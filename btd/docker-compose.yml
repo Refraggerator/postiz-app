@@ -1,0 +1,135 @@
+# Beyond the Decks: Postiz on the Oracle server (/home/ubuntu/postiz)
+#
+# - Everything listens on 127.0.0.1 only. Public access goes through the host
+#   Nginx (postiz.beyondthedecks.de -> 127.0.0.1:5000).
+# - Secrets come from /home/ubuntu/postiz/.env (chmod 600, never committed).
+# - mem_limit on every container so Postiz can never push out the other
+#   services on this host (Minecraft, Nightbreach, ...).
+
+services:
+  postiz:
+    image: ghcr.io/refraggerator/postiz-app:btd
+    container_name: postiz
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATABASE_URL: 'postgresql://postiz:${POSTIZ_DB_PASSWORD}@postiz-postgres:5432/postiz'
+      REDIS_URL: 'redis://postiz-redis:6379'
+      BACKEND_INTERNAL_URL: 'http://localhost:3000'
+      TEMPORAL_ADDRESS: 'temporal:7233'
+    volumes:
+      - postiz-config:/config/
+      - postiz-uploads:/uploads/
+    ports:
+      - '127.0.0.1:5000:5000'
+    mem_limit: 2g
+    networks:
+      - postiz-network
+      - temporal-network
+    depends_on:
+      postiz-postgres:
+        condition: service_healthy
+      postiz-redis:
+        condition: service_healthy
+
+  postiz-postgres:
+    image: postgres:17-alpine
+    container_name: postiz-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postiz
+      POSTGRES_PASSWORD: '${POSTIZ_DB_PASSWORD}'
+      POSTGRES_DB: postiz
+    volumes:
+      - postiz-postgres-data:/var/lib/postgresql/data
+    mem_limit: 512m
+    networks:
+      - postiz-network
+    healthcheck:
+      test: pg_isready -U postiz -d postiz
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  postiz-redis:
+    image: redis:7.2
+    container_name: postiz-redis
+    restart: unless-stopped
+    volumes:
+      - postiz-redis-data:/data
+    mem_limit: 256m
+    networks:
+      - postiz-network
+    healthcheck:
+      test: redis-cli ping
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  # --- Temporal (scheduling engine used by Postiz) ---
+  temporal-elasticsearch:
+    image: elasticsearch:7.17.27
+    container_name: temporal-elasticsearch
+    restart: unless-stopped
+    environment:
+      - cluster.routing.allocation.disk.threshold_enabled=true
+      - cluster.routing.allocation.disk.watermark.low=512mb
+      - cluster.routing.allocation.disk.watermark.high=256mb
+      - cluster.routing.allocation.disk.watermark.flood_stage=128mb
+      - discovery.type=single-node
+      - ES_JAVA_OPTS=-Xms256m -Xmx256m
+      - xpack.security.enabled=false
+    volumes:
+      - temporal-es-data:/usr/share/elasticsearch/data
+    mem_limit: 1g
+    networks:
+      - temporal-network
+
+  temporal-postgresql:
+    image: postgres:16
+    container_name: temporal-postgresql
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: temporal
+      POSTGRES_PASSWORD: '${TEMPORAL_DB_PASSWORD}'
+    volumes:
+      - temporal-postgres-data:/var/lib/postgresql/data
+    mem_limit: 512m
+    networks:
+      - temporal-network
+
+  temporal:
+    image: temporalio/auto-setup:1.28.1
+    container_name: temporal
+    restart: unless-stopped
+    depends_on:
+      - temporal-postgresql
+      - temporal-elasticsearch
+    environment:
+      - DB=postgres12
+      - DB_PORT=5432
+      - POSTGRES_USER=temporal
+      - POSTGRES_PWD=${TEMPORAL_DB_PASSWORD}
+      - POSTGRES_SEEDS=temporal-postgresql
+      - DYNAMIC_CONFIG_FILE_PATH=config/dynamicconfig/development-sql.yaml
+      - ENABLE_ES=true
+      - ES_SEEDS=temporal-elasticsearch
+      - ES_VERSION=v7
+      - TEMPORAL_NAMESPACE=default
+    volumes:
+      - ./dynamicconfig:/etc/temporal/config/dynamicconfig
+    mem_limit: 768m
+    networks:
+      - temporal-network
+
+volumes:
+  postiz-config:
+  postiz-uploads:
+  postiz-postgres-data:
+  postiz-redis-data:
+  temporal-es-data:
+  temporal-postgres-data:
+
+networks:
+  postiz-network:
+  temporal-network:
